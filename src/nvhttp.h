@@ -286,6 +286,19 @@ namespace nvhttp {
   );
 
   /**
+   * @brief Replace a paired client's named override profiles and/or switch the active one.
+   * @param profiles The whole new collection, or nullopt to keep the stored one.
+   * @param active The profile to activate ("" detaches), or nullopt to keep the stored selection.
+   * @return True if the client was found, the request was valid and the change was persisted.
+   *         On false nothing is changed.
+   */
+  bool set_client_override_profiles(
+    std::string_view uuid,
+    std::optional<crypto::override_profiles_t> profiles,
+    std::optional<std::string> active
+  );
+
+  /**
    * @brief Disconnect any active sessions for a paired client.
    * @return True if one or more sessions were stopped.
    */

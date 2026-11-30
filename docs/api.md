@@ -78,6 +78,33 @@ access without changing its permissions or preferences. Setting `enabled` to
 continues to deny access. The response reports `status` and `enabled_updated`;
 failed saves are reported, and a failed disable remains denied in memory.
 
+A client can keep named sets of `config_overrides`, for example a quiet profile
+and a high-bitrate profile, and switch between them in one call.
+`config_overrides` stays the active map that launches and resumes read.
+`/api/clients/list` and the state file expose two extra fields on each client:
+`override_profiles` (an object of profile name to settings object, omitted when
+empty) and `active_override_profile` (omitted when no profile is active). While a
+profile is active, its settings equal `config_overrides`.
+
+`/api/clients/update` accepts the same two fields.
+
+- `override_profiles` is an object of profile name to settings object, or `null` to
+  remove every profile. It replaces the whole collection. Values are stringified
+  as for `config_overrides`. If the active profile is no longer in the collection,
+  the client is detached from it and `config_overrides` is kept. Otherwise
+  `config_overrides` becomes the new copy of the active profile.
+- `active_override_profile` selects the profile to activate and copies its
+  settings into `config_overrides`. An empty string detaches without changing
+  `config_overrides`. A name that is not in the resulting collection fails the
+  request with `status: false` and changes nothing.
+
+`{"uuid":"<uuid>","active_override_profile":"Quiet"}` alone switches profiles
+without touching any other field. A client holds at most 16 profiles, and a name is
+1 to 64 bytes with no control characters and no leading or trailing space. Input
+that breaks these rules, or has a value of the wrong type, is rejected with HTTP
+400 before anything is changed. The response reports `profiles_updated`, which
+is also folded into `status`. The new settings apply from the next launch or resume.
+
 ## GET /api/config
 @copydoc confighttp::getConfig()
 

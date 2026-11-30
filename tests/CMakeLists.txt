@@ -503,6 +503,18 @@ sunshine_add_test_target(
 )
 
 sunshine_add_test_target(
+    NAME test_fast_client_override_profile_policy
+    CATEGORY fast
+    TEST_SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/tests_main.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/unit/test_client_override_profile_policy.cpp"
+    PRODUCT_SOURCES
+    DEFINITIONS
+    LINK_LIBRARIES GTest::gtest
+    DEPENDENCIES
+)
+
+sunshine_add_test_target(
     NAME test_fast_nvenc_api
     CATEGORY fast
     TEST_SOURCES
@@ -2438,6 +2450,12 @@ if(SUNSHINE_TEST_PYTHON_EXECUTABLE AND NOT WIN32)
             --compiler "${CMAKE_CXX_COMPILER}"
             --json-include "$<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>")
     set_tests_properties(test_component_client_enabled_mutation PROPERTIES LABELS "component" TIMEOUT 60)
+    add_test(NAME test_component_client_override_profiles
+        COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
+            "${CMAKE_CURRENT_LIST_DIR}/input/test_client_override_profiles.py"
+            --compiler "${CMAKE_CXX_COMPILER}"
+            --json-include "$<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>")
+    set_tests_properties(test_component_client_override_profiles PROPERTIES LABELS "component" TIMEOUT 60)
 endif()
 if(SUNSHINE_TEST_PYTHON_EXECUTABLE AND NOT WIN32)
     add_test(NAME test_component_truehdr_install

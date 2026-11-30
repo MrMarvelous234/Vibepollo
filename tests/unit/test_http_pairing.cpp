@@ -488,3 +488,88 @@ TEST(PairedStateRecovery, PrimaryWriterGuardIncludesApolloPermissionsAndCommands
   EXPECT_FALSE(statefile::policy::primary_write_allowed(partial, statefile::policy::load_result_e::loaded, backup, nvhttp::state_policy::valid_primary_tree));
   EXPECT_TRUE(statefile::policy::primary_write_allowed(partial, statefile::policy::load_result_e::missing, {}, nvhttp::state_policy::valid_primary_tree));
 }
+
+TEST(PairedStateRecovery, RetainsValidOverrideProfiles) {
+  auto snapshot = paired_snapshot();
+  auto &device = snapshot["root"]["named_devices"][0];
+  device["override_profiles"] = {{"Quiet", {{"fps", "60"}}}, {"Empty", nlohmann::json::object()}, {"Fast", {{"fps", "120"}}}};
+  device["active_override_profile"] = "Quiet";
+  const auto original = snapshot;
+  EXPECT_TRUE(nvhttp::state_policy::valid_primary_json_with_certificates(snapshot.dump(), {}));
+  EXPECT_TRUE(nvhttp::state_policy::normalize_snapshot(snapshot));
+  EXPECT_EQ(snapshot, original);
+}
+
+TEST(PairedStateRecovery, DropsMalformedOverrideProfilesWithoutRejectingTheSnapshot) {
+  // One damaged optional field must not make every paired client unreadable.
+  const auto normalized = [](const nlohmann::json &override_profiles, const nlohmann::json &active) {
+    auto snapshot = paired_snapshot();
+    auto &device = snapshot["root"]["named_devices"][0];
+    device["override_profiles"] = override_profiles;
+    device["active_override_profile"] = active;
+    EXPECT_TRUE(nvhttp::state_policy::valid_primary_json_with_certificates(snapshot.dump(), {}));
+    EXPECT_TRUE(nvhttp::state_policy::normalize_snapshot(snapshot));
+    EXPECT_EQ(snapshot["root"]["named_devices"].size(), 1);
+    return snapshot["root"]["named_devices"][0];
+  };
+
+  for (const auto &collection : {nlohmann::json("text"), nlohmann::json(5), nlohmann::json(true), nlohmann::json(nullptr), nlohmann::json::array({1})}) {
+    const auto device = normalized(collection, "Quiet");
+    EXPECT_FALSE(device.contains("override_profiles"));
+    EXPECT_FALSE(device.contains("active_override_profile"));
+    EXPECT_EQ(device["config_overrides"], (nlohmann::json {{"fps", "60"}}));
+  }
+
+  auto device = normalized({{"Text", "x"}, {"Number", 3}, {"List", nlohmann::json::array()}, {"Good", {{"fps", "60"}, {"bad", 1}, {"", "x"}}}}, "Good");
+  EXPECT_EQ(device["override_profiles"], (nlohmann::json {{"Good", {{"fps", "60"}}}}));
+  EXPECT_EQ(device["active_override_profile"], "Good");
+
+  device = normalized({{" padded", nlohmann::json::object()}, {"", nlohmann::json::object()}, {std::string(65, 'x'), nlohmann::json::object()}, {"Fine", nlohmann::json::object()}}, " padded");
+  EXPECT_EQ(device["override_profiles"], (nlohmann::json {{"Fine", nlohmann::json::object()}}));
+  EXPECT_FALSE(device.contains("active_override_profile"));
+
+  for (const auto &active : {nlohmann::json("Missing"), nlohmann::json(""), nlohmann::json(5), nlohmann::json(nullptr), nlohmann::json::array()}) {
+    device = normalized({{"Fine", nlohmann::json::object()}}, active);
+    EXPECT_EQ(device["override_profiles"].size(), 1);
+    EXPECT_FALSE(device.contains("active_override_profile"));
+  }
+}
+
+TEST(PairedStateRecovery, KeepsOnlyTheFirstSixteenOverrideProfiles) {
+  auto snapshot = paired_snapshot();
+  auto &device = snapshot["root"]["named_devices"][0];
+  device["override_profiles"] = nlohmann::json::object();
+  for (int i = 0; i < 20; ++i) {
+    device["override_profiles"][(i < 10 ? "p0" : "p") + std::to_string(i)] = {{"fps", std::to_string(i)}};
+  }
+  device["active_override_profile"] = "p19";
+  ASSERT_TRUE(nvhttp::state_policy::normalize_snapshot(snapshot));
+  ASSERT_EQ(device["override_profiles"].size(), 16);
+  EXPECT_TRUE(device["override_profiles"].contains("p00"));
+  EXPECT_TRUE(device["override_profiles"].contains("p15"));
+  EXPECT_FALSE(device["override_profiles"].contains("p16"));
+  // The selection pointed at a profile that was dropped.
+  EXPECT_FALSE(device.contains("active_override_profile"));
+}
+
+TEST(PairedStateRecovery, ReadsPropertyTreeEncodedEmptyOverrideProfiles) {
+  auto snapshot = paired_snapshot();
+  auto &device = snapshot["root"]["named_devices"][0];
+  device["override_profiles"] = {{"Empty", ""}, {"Fast", {{"fps", "120"}}}};
+  device["active_override_profile"] = "Empty";
+  ASSERT_TRUE(nvhttp::state_policy::normalize_snapshot(snapshot));
+  EXPECT_EQ(device["override_profiles"], (nlohmann::json {{"Empty", nlohmann::json::object()}, {"Fast", {{"fps", "120"}}}}));
+  EXPECT_EQ(device["active_override_profile"], "Empty");
+  device["override_profiles"] = "";
+  ASSERT_TRUE(nvhttp::state_policy::normalize_snapshot(snapshot));
+  EXPECT_EQ(device["override_profiles"], nlohmann::json::object());
+  EXPECT_FALSE(device.contains("active_override_profile"));
+}
+
+TEST(PairedStateRecovery, StillRejectsMalformedConfigOverridesNextToProfiles) {
+  auto snapshot = paired_snapshot();
+  auto &device = snapshot["root"]["named_devices"][0];
+  device["override_profiles"] = {{"Quiet", {{"fps", "60"}}}};
+  device["config_overrides"] = {{"fps", 60}};
+  EXPECT_FALSE(nvhttp::state_policy::normalize_snapshot(snapshot));
+}

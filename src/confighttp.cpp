@@ -50,6 +50,7 @@
 #include "config.h"
 #include "config_http_log_policy.h"
 #include "config_http_login_limiter.h"
+#include "client_override_profile_policy.h"
 #include "host_stream_control.h"
 #include "update.h"
 #include "confighttp.h"
@@ -3028,6 +3029,14 @@ namespace confighttp {
    *   "perm": <uint32_t>
    * }
    * @endcode
+   *
+   * A client can also keep named sets of `config_overrides`: `override_profiles`
+   * is an object of profile name to settings object (or `null` to remove every
+   * profile) and replaces the whole collection, `active_override_profile` names
+   * the profile to apply from the next launch or resume (`""` detaches without
+   * changing `config_overrides`). A client holds at most 16 profiles. A name is
+   * 1 to 64 bytes, has no control characters and no leading or trailing space.
+   * Malformed values are rejected with 400. The response reports `profiles_updated`.
    */
   void updateClient(resp_https_t response, req_https_t request) {
     if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
@@ -3075,7 +3084,71 @@ namespace confighttp {
         bad_request(response, request, "allow_sleep must be a boolean");
         return;
       }
-      if (!has_extended_fields && (hdr_profile.has_value() || input_tree.contains("allow_sleep") || input_tree.contains("enabled"))) {
+
+      // Settings in a profile are encoded exactly like config_overrides.
+      const auto encode_overrides = [](const nlohmann::json &object) {
+        std::unordered_map<std::string, std::string> overrides;
+        for (const auto &item : object.items()) {
+          std::string key = item.key();
+          if (key == "nvenc_force_split_encode") {
+            key = "nvenc_split_encode";
+          }
+          const auto &val = item.value();
+          if (key.empty() || val.is_null()) {
+            continue;
+          }
+          std::string encoded;
+          if (val.is_string()) {
+            encoded = val.get<std::string>();
+          } else {
+            encoded = val.dump();
+          }
+          overrides[key] = std::move(encoded);
+        }
+        return overrides;
+      };
+      std::optional<crypto::override_profiles_t> override_profiles;
+      if (input_tree.contains("override_profiles")) {
+        const auto &profiles = input_tree["override_profiles"];
+        if (profiles.is_null()) {
+          override_profiles = crypto::override_profiles_t {};
+        } else if (!profiles.is_object()) {
+          bad_request(response, request, "override_profiles must be an object or null");
+          return;
+        } else {
+          if (profiles.size() > nvhttp::override_profile_policy::max_profiles) {
+            bad_request(response, request, "override_profiles holds too many profiles");
+            return;
+          }
+          crypto::override_profiles_t parsed;
+          for (const auto &profile : profiles.items()) {
+            if (!nvhttp::override_profile_policy::valid_name(profile.key())) {
+              bad_request(response, request, "override_profiles has an invalid profile name");
+              return;
+            }
+            if (!profile.value().is_object()) {
+              bad_request(response, request, "override_profiles values must be objects");
+              return;
+            }
+            parsed.emplace(profile.key(), encode_overrides(profile.value()));
+          }
+          override_profiles = std::move(parsed);
+        }
+      }
+      std::optional<std::string> active_override_profile;
+      if (input_tree.contains("active_override_profile")) {
+        if (!input_tree["active_override_profile"].is_string()) {
+          bad_request(response, request, "active_override_profile must be a string");
+          return;
+        }
+        active_override_profile = input_tree["active_override_profile"].get<std::string>();
+      }
+      const bool has_profile_fields = override_profiles.has_value() || active_override_profile.has_value();
+      const auto update_profiles = [&]() {
+        return nvhttp::set_client_override_profiles(uuid, std::move(override_profiles), std::move(active_override_profile));
+      };
+
+      if (!has_extended_fields && (hdr_profile.has_value() || has_profile_fields || input_tree.contains("allow_sleep") || input_tree.contains("enabled"))) {
         bool updated = true;
         if (hdr_profile.has_value()) updated = nvhttp::set_client_hdr_profile(uuid, *hdr_profile);
         if (input_tree.contains("allow_sleep")) {
@@ -3085,6 +3158,10 @@ namespace confighttp {
         if (input_tree.contains("enabled")) {
           output_tree["enabled_updated"] = nvhttp::set_client_enabled(uuid, input_tree["enabled"].get<bool>());
           updated = output_tree["enabled_updated"].get<bool>() && updated;
+        }
+        if (has_profile_fields) {
+          output_tree["profiles_updated"] = update_profiles();
+          updated = output_tree["profiles_updated"].get<bool>() && updated;
         }
         output_tree["status"] = updated;
         send_response(response, output_tree);
@@ -3120,25 +3197,7 @@ namespace confighttp {
         if (input_tree["config_overrides"].is_null()) {
           config_overrides = std::unordered_map<std::string, std::string> {};
         } else if (input_tree["config_overrides"].is_object()) {
-          std::unordered_map<std::string, std::string> overrides;
-          for (const auto &item : input_tree["config_overrides"].items()) {
-            std::string key = item.key();
-            if (key == "nvenc_force_split_encode") {
-              key = "nvenc_split_encode";
-            }
-            const auto &val = item.value();
-            if (key.empty() || val.is_null()) {
-              continue;
-            }
-            std::string encoded;
-            if (val.is_string()) {
-              encoded = val.get<std::string>();
-            } else {
-              encoded = val.dump();
-            }
-            overrides[key] = std::move(encoded);
-          }
-          config_overrides = std::move(overrides);
+          config_overrides = encode_overrides(input_tree["config_overrides"]);
         }
       }
       std::string virtual_display_mode = source("virtual_display_mode").value("virtual_display_mode", "");
@@ -3185,6 +3244,10 @@ namespace confighttp {
       if (input_tree.contains("enabled")) {
         output_tree["enabled_updated"] = nvhttp::set_client_enabled(uuid, input_tree["enabled"].get<bool>());
         updated = output_tree["enabled_updated"].get<bool>() && updated;
+      }
+      if (has_profile_fields) {
+        output_tree["profiles_updated"] = update_profiles();
+        updated = output_tree["profiles_updated"].get<bool>() && updated;
       }
       output_tree["status"] = updated;
       send_response(response, output_tree);

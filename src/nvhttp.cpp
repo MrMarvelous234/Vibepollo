@@ -75,6 +75,7 @@
 #include "pyrowave_protocol.h"
 #include "pyrowave_udp_probe.h"
 #include "state_storage.h"
+#include "client_override_profile_policy.h"
 #include "paired_state_policy.h"
 #include "state_storage_policy.h"
 #include "update.h"
@@ -2595,6 +2596,53 @@ namespace nvhttp {
       return statefile::policy::valid_primary_state(tree, true) && !statefile::policy::valid_primary_state(tree, false);
     }
 
+    void store_override_profiles(nlohmann::json &node, const crypto::named_cert_t &client) {
+      if (!client.override_profiles.empty()) {
+        node["override_profiles"] = client.override_profiles;
+      }
+      if (!client.active_override_profile.empty()) {
+        node["active_override_profile"] = client.active_override_profile;
+      }
+    }
+
+    // Only config_overrides reaches the launch path, so an unusable profile is
+    // skipped instead of making the whole client record unreadable. The effective
+    // map wins over the stored copy of the active profile because an older build
+    // may have edited config_overrides alone.
+    void load_override_profiles(const nlohmann::json &node, crypto::named_cert_t &client) {
+      client.override_profiles.clear();
+      client.active_override_profile.clear();
+      const auto profiles = node.find("override_profiles");
+      if (profiles != node.end() && profiles->is_object()) {
+        for (const auto &profile : profiles->items()) {
+          if (client.override_profiles.size() >= override_profile_policy::max_profiles) {
+            break;
+          }
+          if (!override_profile_policy::valid_name(profile.key()) || !profile.value().is_object()) {
+            continue;
+          }
+          std::unordered_map<std::string, std::string> settings;
+          for (const auto &entry : profile.value().items()) {
+            if (entry.key().empty() || !entry.value().is_string()) {
+              continue;
+            }
+            settings[entry.key()] = entry.value().get<std::string>();
+          }
+          config::merge_config_overrides(client.override_profiles[profile.key()], settings);
+        }
+      }
+      const auto active = node.find("active_override_profile");
+      if (active == node.end() || !active->is_string()) {
+        return;
+      }
+      const auto selected = client.override_profiles.find(active->get<std::string>());
+      if (selected == client.override_profiles.end()) {
+        return;
+      }
+      client.active_override_profile = selected->first;
+      selected->second = client.config_overrides;
+    }
+
     bool save_state_snapshot_locked(const client_t &client, bool allow_missing_state = false) {
       if (!authorization_state_ready.load(std::memory_order_acquire)) return false;
       const auto &vibeshine_path = statefile::vibeshine_state_path();
@@ -2667,6 +2715,7 @@ namespace nvhttp {
           if (!named_cert_p->config_overrides.empty()) {
             named_cert_node["config_overrides"] = named_cert_p->config_overrides;
           }
+          store_override_profiles(named_cert_node, *named_cert_p);
 
           if (!named_cert_p->do_cmds.empty()) {
             nlohmann::json do_cmds_node = nlohmann::json::array();
@@ -2827,6 +2876,7 @@ namespace nvhttp {
                 config::merge_config_overrides(normalized_overrides, named_cert_p->config_overrides);
                 named_cert_p->config_overrides = std::move(normalized_overrides);
               }
+              load_override_profiles(el, *named_cert_p);
               named_cert_p->do_cmds = extract_command_entries(el, "do");
               named_cert_p->undo_cmds = extract_command_entries(el, "undo");
               client.named_devices.emplace_back(named_cert_p);
@@ -4800,6 +4850,7 @@ namespace nvhttp {
         if (!named_cert->config_overrides.empty()) {
           named_cert_node["config_overrides"] = named_cert->config_overrides;
         }
+        store_override_profiles(named_cert_node, *named_cert);
 
         // Add "do" commands if available
         if (!named_cert->do_cmds.empty()) {
@@ -8336,6 +8387,9 @@ namespace nvhttp {
         if (requested_resolution_only) named_cert->requested_resolution_only = *requested_resolution_only;
         if (config_overrides) {
           named_cert->config_overrides = std::move(*config_overrides);
+          if (!named_cert->active_override_profile.empty()) {
+            named_cert->override_profiles.insert_or_assign(named_cert->active_override_profile, named_cert->config_overrides);
+          }
         }
         if (hdr_profile.has_value()) {
           named_cert->hdr_profile = boost::algorithm::trim_copy(*hdr_profile);
@@ -8411,6 +8465,60 @@ namespace nvhttp {
       // A failed grant cannot expand authority. A failed revocation remains
       // denied in this process and is reported as an unsuccessful save.
       if (!saved && allowed) client->allow_sleep = previous;
+      return saved;
+    }
+    return false;
+  }
+
+  bool set_client_override_profiles(
+    std::string_view uuid,
+    std::optional<crypto::override_profiles_t> profiles,
+    std::optional<std::string> active
+  ) {
+    if (profiles) {
+      if (profiles->size() > override_profile_policy::max_profiles) return false;
+      for (auto &[name, settings] : *profiles) {
+        if (!override_profile_policy::valid_name(name)) return false;
+        std::unordered_map<std::string, std::string> normalized;
+        config::merge_config_overrides(normalized, settings);
+        settings = std::move(normalized);
+      }
+    }
+    const bool fresh_state = config::sunshine.flags[config::flag::FRESH_STATE];
+    if (!fresh_state && !authorization_state_ready.load(std::memory_order_acquire)) return false;
+    if (!fresh_state) statefile::migrate_recent_state_keys();
+    std::lock_guard state_lock(statefile::state_mutex());
+    std::lock_guard client_lock(client_mutex);
+    for (auto &client : client_root.named_devices) {
+      if (client->uuid != uuid) continue;
+      // Work on copies so a rejected request or a failed save leaves the record as it was.
+      auto next_profiles = profiles ? *profiles : client->override_profiles;
+      auto next_active = client->active_override_profile;
+      auto next_overrides = client->config_overrides;
+      if (profiles) {
+        if (const auto kept = next_profiles.find(next_active); kept != next_profiles.end()) {
+          next_overrides = kept->second;
+        } else {
+          next_active.clear();
+        }
+      }
+      if (active) {
+        if (!active->empty()) {
+          const auto selected = next_profiles.find(*active);
+          if (selected == next_profiles.end()) return false;
+          next_overrides = selected->second;
+        }
+        next_active = *active;
+      }
+      auto previous_profiles = std::exchange(client->override_profiles, std::move(next_profiles));
+      auto previous_active = std::exchange(client->active_override_profile, std::move(next_active));
+      auto previous_overrides = std::exchange(client->config_overrides, std::move(next_overrides));
+      const bool saved = fresh_state || save_state_snapshot_locked(client_root);
+      if (!saved) {
+        client->override_profiles = std::move(previous_profiles);
+        client->active_override_profile = std::move(previous_active);
+        client->config_overrides = std::move(previous_overrides);
+      }
       return saved;
     }
     return false;

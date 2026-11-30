@@ -99,6 +99,8 @@ namespace crypto {
     }
   };
 
+  using override_profiles_t = std::unordered_map<std::string, std::unordered_map<std::string, std::string>>;
+
   struct named_cert_t {
     std::string name;
     std::string uuid;
@@ -121,6 +123,10 @@ namespace crypto {
     bool allow_sleep = false; // Separate administrator opt-in, never inferred from PERM.
     std::optional<std::int64_t> last_seen;
     std::unordered_map<std::string, std::string> config_overrides;
+    // Named alternatives for config_overrides. While active_override_profile is
+    // set, override_profiles[active_override_profile] equals config_overrides.
+    override_profiles_t override_profiles;
+    std::string active_override_profile;
   };
 
   using p_named_cert_t = std::shared_ptr<named_cert_t>;

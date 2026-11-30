@@ -1,5 +1,6 @@
 #pragma once
 
+#include "client_override_profile_policy.h"
 #include "state_storage_policy.h"
 #include "crypto.h"
 
@@ -8,6 +9,7 @@
 #include <sstream>
 #include <charconv>
 #include <cctype>
+#include <iterator>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -56,6 +58,38 @@ namespace nvhttp::state_policy {
     // Older property-tree writers persisted timestamps as decimal strings.
     value = parsed;
     return true;
+  }
+
+  // Rejecting a client record fails the whole snapshot and, with it, every paired
+  // client. config_overrides is the effective map, so an unusable profile or
+  // selection is dropped here instead.
+  inline void drop_unusable_override_profiles(nlohmann::json &device) {
+    if (const auto profiles = device.find("override_profiles"); profiles != device.end()) {
+      if (*profiles == "") *profiles = nlohmann::json::object();
+      if (!profiles->is_object()) {
+        device.erase(profiles);
+      } else {
+        std::size_t kept = 0;
+        for (auto profile = profiles->begin(); profile != profiles->end();) {
+          if (*profile == "") *profile = nlohmann::json::object();
+          if (kept >= override_profile_policy::max_profiles || !override_profile_policy::valid_name(profile.key()) || !profile->is_object()) {
+            profile = profiles->erase(profile);
+            continue;
+          }
+          for (auto setting = profile->begin(); setting != profile->end();) {
+            setting = setting.key().empty() || !setting->is_string() ? profile->erase(setting) : std::next(setting);
+          }
+          ++kept;
+          ++profile;
+        }
+      }
+    }
+    if (const auto active = device.find("active_override_profile"); active != device.end()) {
+      const auto profiles = device.find("override_profiles");
+      if (!active->is_string() || profiles == device.end() || !profiles->contains(active->get_ref<const std::string &>())) {
+        device.erase(active);
+      }
+    }
   }
 
   // Old property-tree writers encode empty arrays as "". Normalize only those
@@ -123,6 +157,7 @@ namespace nvhttp::state_policy {
             if (!entry.key().empty() && !entry.value().is_string()) return false;
           }
         }
+        drop_unusable_override_profiles(device);
         certs.insert(*certificate);
         const auto [first, inserted] = first_by_cert.emplace(*certificate, std::pair {survivors.size(), index});
         if (!inserted && !allow_duplicate_certificates) {
