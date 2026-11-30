@@ -4,6 +4,8 @@ import vm from 'node:vm';
 import test from 'node:test';
 import ts from 'typescript';
 
+import * as overrideProfiles from '../utils/clientOverrideProfiles.ts';
+
 // Execute the production editor's pure normalization/merge/payload helpers.
 // Vue rendering and API authentication are separate integration boundaries.
 const component = readFileSync(new URL('../views/DevicesView.vue', import.meta.url), 'utf8');
@@ -25,7 +27,11 @@ const declarations = parsed.statements
 const code = ts.transpileModule(declarations, {
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText;
-const context = vm.createContext({ structuredClone, toRaw: (value: unknown) => value });
+const context = vm.createContext({
+  structuredClone,
+  toRaw: (value: unknown) => value,
+  ...overrideProfiles,
+});
 vm.runInContext(code, context);
 const call = (name: string, ...arguments_: unknown[]) => context[name](...arguments_);
 const device = (allow_sleep?: unknown) =>

@@ -3,9 +3,16 @@ import { computed, reactive, toRaw, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 
 import ClientCommands from '@/components/devices/ClientCommands.vue';
+import ClientOverrideProfiles from '@/components/devices/ClientOverrideProfiles.vue';
 import SettingsOverrideEditor from '@/components/settings/SettingsOverrideEditor.vue';
 import DisplayTopologyEditor from '@/components/devices/DisplayTopologyEditor.vue';
 import { AppButton, SettingRow, StatusBadge, UiIcon } from '@/components/ui';
+import {
+  cloneProfiles,
+  serializeProfiles,
+  type OverrideProfiles,
+  type ProfileState,
+} from '@/utils/clientOverrideProfiles';
 
 export type ClientVirtualDisplayMode = 'global' | 'per_client' | 'shared' | 'disabled' | null;
 export type ClientDisplaySelection = 'physical' | 'virtual';
@@ -40,6 +47,8 @@ export interface ClientDeviceDraft {
   prefer10BitSdr: boolean;
   requestedResolutionOnly?: boolean;
   configOverrides: Record<string, unknown>;
+  overrideProfiles: OverrideProfiles;
+  activeOverrideProfile: string;
 }
 
 export interface ClientSettingsMetadata {
@@ -92,6 +101,7 @@ function cloneDraft(value: ClientDeviceDraft): ClientDeviceDraft {
   return {
     ...value,
     configOverrides: structuredClone(toRaw(value.configOverrides ?? {})),
+    overrideProfiles: cloneProfiles(value.overrideProfiles),
     doCommands: structuredClone(toRaw(value.doCommands ?? [])),
     undoCommands: structuredClone(toRaw(value.undoCommands ?? [])),
   };
@@ -105,6 +115,7 @@ function serialized(value: ClientDeviceDraft): string {
         left.localeCompare(right),
       ),
     ),
+    overrideProfiles: serializeProfiles(value.overrideProfiles),
   });
 }
 
@@ -160,6 +171,18 @@ function hasPermission(mask: number): boolean {
 function updatePermission(mask: number, event: Event): void {
   const enabled = (event.target as HTMLInputElement).checked;
   draft.permissions = enabled ? draft.permissions | mask : draft.permissions & ~mask;
+}
+
+const profileState = computed<ProfileState>(() => ({
+  configOverrides: draft.configOverrides,
+  overrideProfiles: draft.overrideProfiles,
+  activeOverrideProfile: draft.activeOverrideProfile,
+}));
+
+function applyProfileState(next: ProfileState): void {
+  draft.configOverrides = next.configOverrides;
+  draft.overrideProfiles = next.overrideProfiles;
+  draft.activeOverrideProfile = next.activeOverrideProfile;
 }
 
 function normalizeVirtualMode(value: unknown): ClientVirtualDisplayMode {
@@ -835,6 +858,13 @@ function applyDisplaySelection(selection: ClientDisplaySelection): void {
         <span>{{ t('clients.shared_display_hdr_warning') }}</span>
       </div>
     </section>
+
+    <ClientOverrideProfiles
+      :state="profileState"
+      :busy="busy"
+      :control-id-prefix="`${controlIdPrefix}-profiles`"
+      @change="applyProfileState"
+    />
 
     <SettingsOverrideEditor
       v-model="draft.configOverrides"

@@ -15,6 +15,7 @@ import {
   UiIcon,
   type StatusTone,
 } from '@/components/ui';
+import ClientProfileSwitch from '@/components/devices/ClientProfileSwitch.vue';
 import ClientSettingsEditor, {
   type ClientDeviceDraft,
   type ClientSettingsMetadata,
@@ -23,6 +24,15 @@ import ClientSettingsEditor, {
 } from '@/components/devices/ClientSettingsEditor.vue';
 import DisplayTopologyEditor from '@/components/devices/DisplayTopologyEditor.vue';
 import { settingsDefaults } from '@/configs/settingsSchema';
+import {
+  cloneProfiles,
+  mergeProfileState,
+  normalizeServerProfiles,
+  profilePayloadFields,
+  profileStateFromServer,
+  serializeProfiles,
+  settleProfiles,
+} from '@/utils/clientOverrideProfiles';
 import { formatRelativeTime } from '@/utils/format';
 
 const { locale, t } = useI18n();
@@ -49,6 +59,8 @@ interface PairedDevice {
   requested_resolution_catalog_supported?: boolean;
   prefer_10bit_sdr?: boolean;
   config_overrides?: Record<string, unknown>;
+  override_profiles?: Record<string, Record<string, unknown>>;
+  active_override_profile?: string;
 }
 
 interface ClientsResponse {
@@ -161,6 +173,7 @@ function normalizeDevice(device: unknown, index: number): PairedDevice {
       ? (device as Record<string, unknown>)
       : {};
   const configOverrides = recordValue(raw.config_overrides);
+  const profiles = normalizeServerProfiles(raw.override_profiles, raw.active_override_profile);
   const fallbackIdentity = [
     raw.name,
     raw.display_mode,
@@ -198,6 +211,8 @@ function normalizeDevice(device: unknown, index: number): PairedDevice {
     ),
     prefer_10bit_sdr: booleanValue(raw.prefer_10bit_sdr, false),
     config_overrides: configOverrides ? structuredClone(toRaw(configOverrides)) : {},
+    override_profiles: profiles.overrideProfiles,
+    active_override_profile: profiles.activeOverrideProfile,
   };
 }
 
@@ -330,6 +345,7 @@ function cloneDraft(value: ClientDeviceDraft): ClientDeviceDraft {
   return {
     ...value,
     configOverrides: structuredClone(toRaw(value.configOverrides ?? {})),
+    overrideProfiles: cloneProfiles(value.overrideProfiles),
     doCommands: structuredClone(toRaw(value.doCommands ?? [])),
     undoCommands: structuredClone(toRaw(value.undoCommands ?? [])),
   };
@@ -405,6 +421,11 @@ function draftFromDevice(device: PairedDevice): ClientDeviceDraft {
       device.config_overrides && typeof device.config_overrides === 'object'
         ? structuredClone(toRaw(device.config_overrides))
         : {},
+    ...profileStateFromServer(
+      device.override_profiles,
+      device.active_override_profile,
+      device.config_overrides,
+    ),
   };
 }
 
@@ -416,6 +437,7 @@ function serializedDraft(value: ClientDeviceDraft): string {
         left.localeCompare(right),
       ),
     ),
+    overrideProfiles: serializeProfiles(value.overrideProfiles),
   });
 }
 
@@ -566,6 +588,36 @@ async function toggleEnabled(device: PairedDevice, event: Event): Promise<void> 
   }
 }
 
+async function switchProfile(device: PairedDevice, profile: string): Promise<void> {
+  if (busyUuid.value) return;
+  busyUuid.value = device.uuid;
+  accessMutationPending = true;
+  ++devicesLoadRevision; // Fence a list request that started before this mutation.
+  error.value = '';
+  notice.value = '';
+  try {
+    const response = await apiPost<MutationResponse>('/api/clients/update', {
+      uuid: device.uuid,
+      active_override_profile: profile,
+    });
+    if (response.status !== true) throw new Error('client-update-rejected');
+    notice.value = t('ui.devices.notice.profile_switched', {
+      name: deviceDisplayName(device),
+      profile,
+    });
+  } catch {
+    error.value = t('ui.devices.error.profile_switch');
+  } finally {
+    // Read back even after a failure so the switch shows what the host kept.
+    try {
+      await loadDevices(true, true);
+    } finally {
+      accessMutationPending = false;
+      busyUuid.value = '';
+    }
+  }
+}
+
 function statusFor(device: PairedDevice): { label: string; tone: StatusTone } {
   if (!hasClientAccess(device)) return { label: t('ui.devices.status.blocked'), tone: 'danger' };
   if (device.connected) return { label: t('ui.devices.status.streaming'), tone: 'success' };
@@ -665,6 +717,7 @@ function updatePayload(device: PairedDevice, draft: ClientDeviceDraft): Record<s
     requested_resolution_only: draft.requestedResolutionOnly,
     hdr_profile: draft.hdrProfile.trim(),
     config_overrides: cleanOverrides(draft.configOverrides),
+    ...profilePayloadFields(draft, Object.keys(device.override_profiles ?? {}).length > 0),
   };
   return payload;
 }
@@ -733,6 +786,14 @@ function mergeLatestDraft(
     if (localValue === undefined) delete merged.configOverrides[key];
     else merged.configOverrides[key] = structuredClone(toRaw(localValue));
   }
+
+  const profiles = mergeProfileState(origin, local, latest);
+  if (!profiles) return { conflict: true };
+  merged.activeOverrideProfile = profiles.activeOverrideProfile;
+  merged.overrideProfiles = settleProfiles({
+    configOverrides: merged.configOverrides,
+    ...profiles,
+  });
   return { draft: merged, conflict: false };
 }
 
@@ -1041,6 +1102,16 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
+            <ClientProfileSwitch
+              v-if="Object.keys(device.override_profiles ?? {}).length"
+              class="device-row__profiles"
+              :profiles="device.override_profiles ?? {}"
+              :active="device.active_override_profile ?? ''"
+              :busy="Boolean(busyUuid)"
+              :control-id-prefix="`device-profile-${device.uuid}`"
+              @select="switchProfile(device, $event)"
+            />
+
             <section class="device-editor">
               <button
                 type="button"
@@ -1317,6 +1388,11 @@ onBeforeUnmount(() => {
 
 .device-row code {
   color: var(--vs-color-text-muted);
+}
+
+.device-row__profiles {
+  padding: var(--vs-space-12) var(--vs-space-20);
+  border-top: 1px solid var(--vs-color-border-subtle);
 }
 
 .device-editor {
